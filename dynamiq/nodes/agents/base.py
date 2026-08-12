@@ -40,6 +40,7 @@ from dynamiq.nodes.agents.utils import (
     is_video_file,
     process_tool_output_with_sandbox_persistence,
 )
+from dynamiq.nodes.cloning import carry_mock_exclusions, regenerate_node_ids
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.nodes.node import NodeDependency, ensure_config
 from dynamiq.nodes.schema_utils import strip_inaccessible_fields
@@ -1444,27 +1445,6 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 merged_input[key] = value
                 debug_info.append(f"  - From {source}: Set {key}={value}")
 
-    def _regenerate_node_ids(self, obj: Any) -> Any:
-        """Recursively assign new IDs to cloned nodes and nested models."""
-        if isinstance(obj, BaseModel):
-            if hasattr(obj, "id"):
-                setattr(obj, "id", str(uuid4()))
-
-            for field_name in getattr(obj, "model_fields", {}):
-                value = getattr(obj, field_name)
-                if isinstance(value, list):
-                    setattr(obj, field_name, [self._regenerate_node_ids(item) for item in value])
-                elif isinstance(value, dict):
-                    setattr(obj, field_name, {k: self._regenerate_node_ids(v) for k, v in value.items()})
-                else:
-                    setattr(obj, field_name, self._regenerate_node_ids(value))
-            return obj
-        if isinstance(obj, list):
-            return [self._regenerate_node_ids(item) for item in obj]
-        if isinstance(obj, dict):
-            return {k: self._regenerate_node_ids(v) for k, v in obj.items()}
-        return obj
-
     def _clone_tool_for_execution(
         self,
         tool: Node,
@@ -1477,15 +1457,16 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         """Prepare a tool for isolated execution: optionally clone, regenerate IDs, align config overrides."""
         base_config = ensure_config(config)
         original_id = tool.id
+        id_map: dict[str, set[str]] = {}
         if clone:
             try:
-                tool = self._regenerate_node_ids(tool.clone())
+                tool = regenerate_node_ids(tool.clone(), id_map)
             except Exception as e:
                 logger.warning(f"Agent {self.name} - {self.id}: failed to clone tool {tool.name}: {e}")
                 return tool, base_config
         else:
             try:
-                self._regenerate_node_ids(tool)
+                regenerate_node_ids(tool, id_map)
             except Exception as e:
                 logger.warning(f"Agent {self.name} - {self.id}: failed to regenerate IDs for tool {tool.name}: {e}")
                 return tool, base_config
@@ -1503,6 +1484,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             if override and tool.id != original_id:
                 base_config = base_config.model_copy(deep=False)
                 base_config.nodes_override[tool.id] = override
+
+            if target_id and original_id in id_map:
+                id_map[original_id] = {target_id}
+            base_config = carry_mock_exclusions(base_config, id_map)
         except Exception as e:
             logger.warning(f"Agent {self.name} - {self.id}: failed to align config override for tool {tool.name}: {e}")
 
@@ -1619,9 +1604,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         )
 
         is_child_agent = isinstance(tool, SubAgentTool)
+        # Resolved before the sub-agent is built: a mocked delegation suppresses the whole
+        # sub-agent, so constructing it (LLM clients, tools, factory blueprints) just to throw
+        # it away would be wasted work on every suppressed call.
+        is_delegation_mocked = is_child_agent and tool.resolve_mock(ensure_config(config)) is not None
         resolved_agent = None
         try:
-            resolved_agent = tool.get_or_create_agent() if is_child_agent else None
+            resolved_agent = tool.get_or_create_agent() if is_child_agent and not is_delegation_mocked else None
 
             if resolved_agent is not None:
                 merged_input, stripped_fields = strip_inaccessible_fields(
@@ -1729,6 +1718,11 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     override_source_ids=[tool.id],
                     target_id=tool_run_id,
                 )
+
+            if is_delegation_mocked:
+                # Running the wrapper (which short-circuits) rather than the agent keeps the
+                # sub-agent — its LLM and its own tools — from executing at all.
+                tool_to_run = tool
 
             check_cancellation(config)
             # Parked in a delegate call we can't drive the page — hand it to the subagent. Skipped
